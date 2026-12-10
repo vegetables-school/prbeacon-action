@@ -1,0 +1,25 @@
+{
+  "name": "prbeacon-action",
+  "version": "0.1.0",
+  "description": "Upload a static GitHub PR preview to PRBeacon over HTTPS.",
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --platform=node --target=node24 --legal-comments=eof --outfile=dist/index.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vegetables-school/prbeacon-action.git"
+  },
+  "license": "Apache-2.0",
+  "type": "commonjs",
+  "private": true,
+  "dependencies": {
+    "yazl": "3.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "@types/yazl": "3.3.1",
+    "esbuild": "0.28.2",
+    "typescript": "6.0.3"
+  }
+}
