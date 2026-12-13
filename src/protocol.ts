@@ -6,16 +6,14 @@ const shaPattern = /^[a-f0-9]{40}$/;
 const uploadPattern = /^[1-9][0-9]{0,19}-[1-9][0-9]{0,8}$/;
 const aliasPattern = /^[a-z0-9](?:[a-z0-9-]{0,14}[a-z0-9])?$/;
 export const maxArchive = 100 * 1024 ** 2;
-export const maxExtracted = 300 * 1024 ** 2;
-export const maxEntries = 5000;
 
-export type Publication = { pr: string; sha: string; upload: string; digest: string; alias?: string };
+export type Publication = { pr: string; sha: string; upload: string; digest: string; build: string; artifact: string; alias?: string };
 export type Method = 'PUT' | 'POST';
 
 export function validatePublication(publication: Publication, repositoryId: string) {
-  const { pr, sha, upload, digest, alias } = publication;
+  const { pr, sha, upload, digest, build, artifact, alias } = publication;
   if (!repositoryIdPattern.test(repositoryId) || !prPattern.test(pr) || !shaPattern.test(sha) ||
-      !uploadPattern.test(upload) || !/^[a-f0-9]{64}$/.test(digest)) {
+      !uploadPattern.test(upload) || !repositoryIdPattern.test(build) || !repositoryIdPattern.test(artifact) || !/^[a-f0-9]{64}$/.test(digest)) {
     throw new Error('Invalid publication metadata');
   }
   if (alias !== undefined && (!aliasPattern.test(alias) || /^pr-[0-9]+$/.test(alias))) {
@@ -24,10 +22,10 @@ export function validatePublication(publication: Publication, repositoryId: stri
 }
 
 export function audience(origin: string, method: Method, repositoryId: string, publication: Publication) {
-  const { pr, sha, upload, digest, alias } = publication;
-  let fingerprint = createHash('sha256').update([repositoryId, pr, sha, upload, digest].join('/')).digest('hex');
+  const { pr, sha, upload, digest, build, artifact, alias } = publication;
+  let fingerprint = createHash('sha256').update([repositoryId, pr, sha, upload, digest, build, artifact].join('/')).digest('hex');
   if (method === 'POST' && alias !== undefined) {
     fingerprint = createHash('sha256').update(`${fingerprint}/${alias}`).digest('hex');
   }
-  return `${origin}/preview/v1/${method.toLowerCase()}/${fingerprint}`;
+  return `${origin}/preview/v2/${method.toLowerCase()}/${fingerprint}`;
 }

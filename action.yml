@@ -1,14 +1,11 @@
 name: PRBeacon Action
 description: Upload a static artifact over HTTPS to a PRBeacon server
 inputs:
-  directory:
-    description: Path to the downloaded artifact directory
-    required: true
   upload-url:
     description: HTTPS origin of the CI upload host
     required: true
   github-token:
-    description: Job token with pull-requests read permission
+    description: Job token with actions and pull-requests read permissions
     required: true
   alias:
     description: Optional 1–16 character hostname prefix for a new PR preview
