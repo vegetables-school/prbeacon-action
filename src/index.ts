@@ -1,14 +1,17 @@
-import { createReadStream } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { createReadStream, createWriteStream } from 'node:fs';
 import { appendFile, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { request } from 'node:https';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { archive } from './archive.js';
-import { audience, prPattern, repositoryIdPattern, validatePublication } from './protocol.js';
+import { join } from 'node:path';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { audience, maxArchive, prPattern, repositoryIdPattern, validatePublication } from './protocol.js';
 import type { Method, Publication } from './protocol.js';
 
 type Pull = { number: number; state: string; head: { sha: string; ref: string; repo: { id: number } | null } };
 type Run = {
+  id: number;
   event: string; conclusion: string; head_sha: string; head_branch: string;
   head_repository: { id: number; owner: { login: string } } | null;
   pull_requests?: { number: number }[];
@@ -53,6 +56,46 @@ async function identifyPr(run: Run, repository: string) {
   return String(number);
 }
 
+type Artifact = { id: number; name: string; digest: string; size_in_bytes: number; expired: boolean };
+
+async function fetchArtifact(repository: string, build: string, destination: string) {
+  const base = `${required('GITHUB_API_URL')}/repos/${repository}/actions`;
+  const token = required('INPUT_GITHUB-TOKEN');
+  const { artifacts, total_count } = await json<{ artifacts: Artifact[]; total_count: number }>(
+    new URL(`${base}/runs/${build}/artifacts?name=preview-site&per_page=2`), token, 'GitHub artifact lookup');
+  const [artifact] = artifacts;
+  if (total_count !== 1 || artifacts.length !== 1 || artifact.name !== 'preview-site' || artifact.expired !== false ||
+      !Number.isSafeInteger(artifact.id) || artifact.id <= 0 || !/^sha256:[a-f0-9]{64}$/.test(artifact.digest) ||
+      !Number.isSafeInteger(artifact.size_in_bytes) || artifact.size_in_bytes <= 0 || artifact.size_in_bytes > maxArchive) {
+    throw new Error('Expected exactly one unexpired preview-site artifact with a GitHub SHA-256 digest');
+  }
+  const signal = AbortSignal.timeout(180_000);
+  let response = await fetch(`${base}/artifacts/${artifact.id}/zip`, {
+    headers: { Authorization: `Bearer ${token}` }, redirect: 'manual', signal,
+  });
+  if (response.status === 302) {
+    const next = new URL(response.headers.get('location') ?? '');
+    await response.body?.cancel();
+    if (next.protocol !== 'https:' || next.username || next.password) throw new Error('Invalid GitHub artifact download URL');
+    response = await fetch(next, { redirect: 'error', signal });
+  }
+  if (!response.ok || !response.body) throw new Error('Unable to download the GitHub artifact');
+  const hash = createHash('sha256');
+  let size = 0;
+  const limit = new Transform({
+    transform(chunk: Buffer, _encoding, done) {
+      size += chunk.length;
+      if (size > artifact.size_in_bytes) return done(new Error('Artifact exceeds the GitHub size'));
+      hash.update(chunk);
+      done(null, chunk);
+    },
+  });
+  await pipeline(response.body, limit, createWriteStream(destination, { flags: 'wx', mode: 0o600 }));
+  const digest = hash.digest('hex');
+  if (size !== artifact.size_in_bytes || artifact.digest !== `sha256:${digest}`) throw new Error('GitHub artifact digest or size mismatch');
+  return { artifact: String(artifact.id), size, digest };
+}
+
 async function send(origin: URL, method: Method, repositoryId: string, publication: Publication, path: string,
   body: Buffer | string, size: number) {
   const oidc = new URL(required('ACTIONS_ID_TOKEN_REQUEST_URL'));
@@ -62,7 +105,7 @@ async function send(origin: URL, method: Method, repositoryId: string, publicati
   const headers = {
     Authorization: `Bearer ${value}`, 'Content-Length': size,
     'Content-Type': method === 'PUT' ? 'application/zip' : 'application/json',
-    ...(method === 'PUT' ? { 'X-Preview-Digest': publication.digest } : {}),
+    ...(method === 'PUT' ? { 'X-Preview-Digest': publication.digest, 'X-Preview-Build': publication.build, 'X-Preview-Artifact': publication.artifact } : {}),
   };
   return new Promise<string>((resolveResponse, reject) => {
     const outgoing = request(new URL(path, origin), { method, headers, signal: AbortSignal.timeout(180_000) });
@@ -95,7 +138,6 @@ async function send(origin: URL, method: Method, repositoryId: string, publicati
 }
 
 async function main() {
-  const source = resolve(required('INPUT_DIRECTORY'));
   const origin = new URL(required('INPUT_UPLOAD-URL'));
   if (origin.protocol !== 'https:' || origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash) {
     throw new Error('upload-url must be an HTTPS origin');
@@ -106,14 +148,16 @@ async function main() {
     throw new Error('GitHub returned invalid repository metadata');
   }
   const { workflow_run: run } = JSON.parse(await readFile(required('GITHUB_EVENT_PATH'), 'utf8')) as { workflow_run: Run };
+  if (!Number.isSafeInteger(run?.id) || run.id <= 0) throw new Error('GitHub returned an invalid build run ID');
+  const build = String(run.id);
   const pr = await identifyPr(run, repository);
   const upload = `${required('GITHUB_RUN_ID')}-${required('GITHUB_RUN_ATTEMPT')}`;
   const alias = process.env.INPUT_ALIAS || undefined;
   const temp = await mkdtemp(join(tmpdir(), 'prbeacon-upload-'));
   try {
     const path = join(temp, 'preview.zip');
-    const { size, digest } = await archive(source, path);
-    const publication = { pr, sha: run.head_sha, upload, digest, alias };
+    const { size, digest, artifact } = await fetchArtifact(repository, build, path);
+    const publication = { pr, sha: run.head_sha, upload, digest, alias, build, artifact };
     validatePublication(publication, repositoryId);
     await send(origin, 'PUT', repositoryId, publication, `/incoming/${repositoryId}/${pr}/${publication.sha}/${upload}.zip`, path, size);
     const manifest = Buffer.from(JSON.stringify(publication));
